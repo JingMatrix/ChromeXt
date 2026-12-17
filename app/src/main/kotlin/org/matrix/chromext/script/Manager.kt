@@ -2,10 +2,8 @@ package org.matrix.chromext.script
 
 import android.content.ContentValues
 import android.content.Context
-import android.database.AbstractWindowedCursor
-import android.database.CursorWindow
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
-import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import org.matrix.chromext.Chrome
@@ -21,7 +19,20 @@ import org.matrix.chromext.utils.shouldBypassSandbox
 
 object ScriptDbManager {
 
-  val scripts = query()
+  // Characters per substr() chunk when reading `code` / `storage`; far below
+  // any CursorWindow limit even for multi-byte text.
+  private const val TEXT_CHUNK_SIZE = 256 * 1024
+
+  // An exception escaping this initializer surfaces as
+  // ExceptionInInitializerError, after which every access to this object
+  // throws NoClassDefFoundError and the whole module is dead. Degrade to an
+  // empty script list instead.
+  val scripts: MutableList<Script> =
+      runCatching { query() }
+          .getOrElse {
+            Log.ex(it, "Fail to load scripts from SQL database.")
+            mutableListOf()
+          }
   val cosmeticFilters: MutableMap<String, String>
   val userAgents: MutableMap<String, String>
   val cspRules: MutableMap<String, String>
@@ -197,26 +208,80 @@ object ScriptDbManager {
       selectionArgs: Array<String>? = null,
   ): MutableList<Script> {
     val dbHelper = ScriptDbHelper(Chrome.getContext())
-    val db = dbHelper.readableDatabase
-    val cursor = db.query("script", null, selection, selectionArgs, null, null, null)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      (cursor as AbstractWindowedCursor).setWindow(CursorWindow("max", 1024 * 1024 * 10.toLong()))
-    }
-    val quried_scripts = mutableListOf<Script>()
-    with(cursor) {
-      while (moveToNext()) {
-        val id = getString(getColumnIndexOrThrow("id"))
-        val meta = getString(getColumnIndexOrThrow("meta"))
-        val code = getString(getColumnIndexOrThrow("code"))
-        val storage = getString(getColumnIndexOrThrow("storage"))
-        val script = parseScript(meta + code, storage)
-        if (script != null && script.id == id) {
-          quried_scripts.add(script)
-        }
+    try {
+      val db = dbHelper.readableDatabase
+      // Only the small columns go through the bulk cursor. `code` and
+      // `storage` can each exceed the CursorWindow (a script caching data
+      // in GM storage easily passes 10MB), and a single such row makes
+      // moveToNext() throw SQLiteBlobTooBigException for the whole query.
+      // They are read per script below, in chunks, with failures isolated
+      // to that script.
+      val rows = mutableListOf<Pair<String, String>>()
+      db.query("script", arrayOf("id", "meta"), selection, selectionArgs, null, null, null)
+          .use { cursor ->
+            while (cursor.moveToNext()) {
+              rows.add(
+                  cursor.getString(cursor.getColumnIndexOrThrow("id")) to
+                      cursor.getString(cursor.getColumnIndexOrThrow("meta")))
+            }
+          }
+      val queriedScripts = mutableListOf<Script>()
+      rows.forEach { (id, meta) ->
+        runCatching {
+              val code = readTextColumn(db, "code", id)
+              val storage = readTextColumn(db, "storage", id)
+              if (code != null) {
+                val script = parseScript(meta + code, storage)
+                if (script != null && script.id == id) {
+                  queriedScripts.add(script)
+                }
+              }
+            }
+            .onFailure {
+              // Skip only this script. Leaving its row untouched also keeps
+              // updateScriptStorage() from overwriting storage that failed
+              // to load with an empty object.
+              Log.e("Fail to load script ${id} from SQL database, skipping it.")
+              Log.ex(it)
+            }
       }
+      return queriedScripts
+    } finally {
+      dbHelper.close()
     }
-    cursor.close()
-    dbHelper.close()
-    return quried_scripts
+  }
+
+  /**
+   * Reads one TEXT column of one script row in chunks, so a value larger than the CursorWindow
+   * can still be loaded. Returns null when the row or the value is NULL. [column] must be a
+   * fixed internal column name, never user input.
+   */
+  private fun readTextColumn(db: SQLiteDatabase, column: String, id: String): String? {
+    val length =
+        db.rawQuery("SELECT length(${column}) FROM script WHERE id = ?", arrayOf(id)).use {
+            cursor ->
+          if (!cursor.moveToFirst() || cursor.isNull(0)) return null
+          cursor.getInt(0)
+        }
+    if (length == 0) return ""
+    val builder = StringBuilder(length)
+    // substr() positions are 1-based and count characters for TEXT, matching
+    // length() above.
+    var offset = 1
+    while (offset <= length) {
+      val chunk =
+          db.rawQuery(
+                  "SELECT substr(${column}, ${offset}, ${TEXT_CHUNK_SIZE})" +
+                      " FROM script WHERE id = ?",
+                  arrayOf(id),
+              )
+              .use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+      if (chunk.isNullOrEmpty()) break
+      builder.append(chunk)
+      // Advance by code points, not UTF-16 units: SQLite counts characters,
+      // so chunk.length would skip text after any surrogate pair.
+      offset += chunk.codePointCount(0, chunk.length)
+    }
+    return builder.toString()
   }
 }
